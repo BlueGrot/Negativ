@@ -479,7 +479,8 @@ struct InspectorView: View {
                             }
                             .help("Film stock, for the current and the selected frames: how the negative is printed")
                             Text(film.isTrained ? "Trained on \(film.trainedOn ?? "")"
-                                                : "Not trained yet: printed like Generic")
+                                 : film.fromDatasheet.map { "Simulated from \($0); not trained on photos yet" }
+                                 ?? "Not trained yet: printed like Generic")
                                 .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
