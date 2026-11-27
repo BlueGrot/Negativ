@@ -52,7 +52,10 @@ struct EditorCanvas: View {
                     // Zoomed in: the visible area rendered from the full-resolution scan once the
                     // view settles (the enlarged preview shows meanwhile).
                     let visible = fit.intersection(CGRect(origin: .zero, size: geo.size))
-                    let request = detailRequest(zoomed: zoom > 1.05 && !stale, fit: fit, visible: visible, region: region)
+                    // Also when the preview is simply too coarse for what's shown: a frame cropped
+                    // out of a big sheet covers few preview pixels even without zooming.
+                    let coarse = pxW / Double(max(fit.width, 1)) < Double(NSScreen.main?.backingScaleFactor ?? 2) * 0.9
+                    let request = detailRequest(zoomed: (zoom > 1.05 || coarse) && !stale, fit: fit, visible: visible, region: region)
                     let detailKey = request.map { makeDetailKey($0, image: img, fullFrame: showsFullFrame) } ?? ""
                     if let detail, detail.key == detailKey, !detailKey.isEmpty {
                         Image(decorative: detail.image, scale: 1)
@@ -532,7 +535,8 @@ struct InspectorView: View {
                         } label: {
                             Label("Split", systemImage: "rectangle.split.3x1")
                         }
-                        .help("Find every frame in this scan; each extra frame becomes a virtual copy (⇧⌘K)")
+                        .disabled(app.splitting > 0)
+                        .help("Find every frame on the selected scans (a sheet of strips, a strip of several frames). Each frame gets its own entry in the roll, straightened and cropped (⇧⌘K)")
                     }
                     HStack {
                         Picker("Aspect", selection: $editor.aspect) {

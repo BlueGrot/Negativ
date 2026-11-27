@@ -9,11 +9,7 @@ struct ContentView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 190, ideal: 220)
         } detail: {
-            if let roll = app.roll {
-                RollView(roll: roll)
-            } else {
-                EmptyLibraryView()
-            }
+            DetailView(live: app.live)
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             let group = DispatchGroup()
@@ -33,6 +29,22 @@ struct ContentView: View {
         }
         .sheet(isPresented: $app.showExport) {
             if let roll = app.roll { ExportSheet(roll: roll) }
+        }
+    }
+}
+
+struct DetailView: View {
+    @EnvironmentObject var app: AppModel
+    @EnvironmentObject var tether: SonyTether
+    @ObservedObject var live: LiveViewModel
+
+    var body: some View {
+        if let roll = app.roll {
+            RollView(roll: roll, live: live)
+        } else if live.isOn && tether.cameraName != nil {
+            LiveViewCanvas(live: live)
+        } else {
+            EmptyLibraryView()
         }
     }
 }
@@ -57,9 +69,15 @@ struct EmptyLibraryView: View {
 
 struct SidebarView: View {
     @EnvironmentObject var app: AppModel
+    @EnvironmentObject var tether: SonyTether
 
     var body: some View {
         List(selection: $app.selectedRoll) {
+            if let name = tether.cameraName {
+                Section("Camera") {
+                    CameraRow(name: name, live: app.live)
+                }
+            }
             Section("Memory cards") {
                 if app.cards.isEmpty {
                     Text("No card inserted").foregroundStyle(.tertiary)
@@ -108,16 +126,54 @@ struct SidebarView: View {
     }
 }
 
+/// The tethered camera in the sidebar: clicking it opens (or closes) its live view.
+struct CameraRow: View {
+    let name: String
+    @ObservedObject var live: LiveViewModel
+    @EnvironmentObject var tether: SonyTether
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(name, systemImage: live.isOn ? "camera.viewfinder" : "camera")
+                switch tether.status {
+                case .connecting: Text("Connecting…").font(.caption).foregroundStyle(.secondary)
+                case .busy: Text("Taking picture…").font(.caption).foregroundStyle(.secondary)
+                case .failed(_, let why): Text(why).font(.caption).foregroundStyle(.secondary)
+                case .ready: Text("Space takes a picture").font(.caption).foregroundStyle(.secondary)
+                case .none: EmptyView()
+                }
+            }
+            Spacer()
+            if tether.isReady || live.isOn {
+                Button(live.isOn ? "Close" : "Live View") { live.isOn.toggle() }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { if tether.isReady || live.isOn { live.isOn.toggle() } }
+        .help(live.isOn ? "Close live view (L or Esc)" : "Open the camera's live view (L)")
+    }
+}
+
 struct RollView: View {
     @ObservedObject var roll: RollStore
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var editor: EditorModel
+    @EnvironmentObject var tether: SonyTether
+    @ObservedObject var live: LiveViewModel
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                EditorCanvas()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Group {
+                    if live.isOn && tether.cameraName != nil {
+                        LiveViewCanvas(live: live)
+                    } else {
+                        EditorCanvas()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
                 InspectorView()
                     .frame(width: 290)
@@ -144,6 +200,25 @@ struct RollView: View {
                     Label("Negative", systemImage: "circle.lefthalf.filled")
                 }
                 .help("Show the unprocessed negative (N)")
+            }
+            if tether.cameraName != nil {
+                ToolbarItem {
+                    Toggle(isOn: $live.isOn) {
+                        Label("Live View", systemImage: "camera.viewfinder")
+                    }
+                    .help("Live view from \(tether.cameraName ?? "the camera"), with focus peaking (L)")
+                }
+                ToolbarItem {
+                    Button { app.captureFromCamera() } label: {
+                        if app.capturing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Take Picture", systemImage: "camera.shutter.button")
+                        }
+                    }
+                    .disabled(!tether.isReady || app.capturing)
+                    .help("Take a picture with \(tether.cameraName ?? "the camera") (Space)")
+                }
             }
             ToolbarItem {
                 Button { app.showExport = true } label: { Label("Export", systemImage: "square.and.arrow.up") }

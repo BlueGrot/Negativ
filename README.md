@@ -4,10 +4,13 @@ A macOS film-negative scanning app (SwiftUI + Core Image, macOS 14+).
 
 - **Open** (⌘O) – image files (JPEG, TIFF, RAW…) or folders; also by dragging onto the window, dropping on the Dock icon or Finder's Open With. A file opens in its folder's roll.
 - **Import** – insert a memory card (any volume with a `DCIM` folder) and the import sheet opens with auto-inverted previews, newest first. Files already in the library are marked and left unselected. Frames are copied into a new roll folder under `~/Pictures/Negativ`.
-- **Invert** – colour negative, B&W negative or slide. Inversion works in density (log) space. Levels are set per channel from the cropped frame, which removes the orange mask. You can also measure the film base from the rebate with the eyedropper (B).
+- **Shoot from the camera** – a Sony camera on USB in PC Remote mode (tested: A7C) shows under Camera in the sidebar. Space, the shutter button in the toolbar or File ▸ Take Picture with Camera shoots and puts the RAW straight into the open roll (or a new "date Capture" roll). The new frame takes the film settings of the frame on screen, without its crop, and is auto-cropped (File ▸ Auto Crop New Pictures). Uses Image Capture's PTP pass-through with Sony's remote-control commands; no extra software. About 1.6 s per picture; the first one waits 3 s after connecting.
+- **Live view** (L, or the viewfinder button in the toolbar) – the tethered camera's picture (1024 × 680, about 10 frames a second) in place of the editor, for framing and focusing. Focus peaking (P: off, low, mid, high) marks sharp edges in red. The camera's magnifier (M: off, 5.9×, 11.7×) shows the grain: click in the picture to magnify there, click again to move the magnified area. The focus figure measures the detail in the picture and rises as the grain sharpens; its white mark holds the best so far (click it to reset). Space still shoots; Escape leaves live view.
+- **Invert** – colour negative, B&W negative or slide. Inversion works in density (log) space. Colour negatives are decoded from RAW with a warm white balance (2000 K) that neutralises the orange mask before the camera's colour matrix; under the camera's own balance the matrix drives the little blue under the mask below zero, which inverts to a strong blue cast. Levels are set per channel from the cropped frame, which removes the orange mask. You can also measure the film base from the rebate with the eyedropper (B).
 - **Geometry** – rotate (⌘[ / ⌘]), flip, straighten ±10°, crop (C) with aspect presets (6×6, 6×7, 645, XPan…).
 - **Auto crop** (A) – finds the film frame in the scan and straightens it: rebate, gaps between frames, holder mask and backlight are cropped away. Applies to every frame selected in the filmstrip.
-- **Virtual copies** – a scan holding several frames (a strip on a light table) can be split into one frame each (Split, ⇧⌘K), or duplicated by hand (⌘D). Copies share the file and export as `NAME-2`, `NAME-3`…
+  On 35 mm film with the perforations in view, the two rows of holes give the tilt and the scale; the frame is 24 × 36 mm between them, one every eight perforations. A camera puts every frame of a roll at the same place against the perforations, so when several frames are cropped together, the ones with clear gaps between frames set that place and the rest (thin or blank frames) are placed there too.
+- **Sheets and strips** – a scan holding several frames (two strips of six from a flatbed, a strip on a light table) is split into one roll entry per frame with Split (⇧⌘K): every strip is found with its own tilt, cut into frames at the gaps between them, and each frame is straightened and cropped. Works on all selected scans at once. The entries are virtual copies sharing the scan file (⌘D makes one by hand); they export as `NAME-2`, `NAME-3`…
 - **Film type** – B&W film is detected when a roll is opened and set to B&W mode on frames not yet edited.
 - **Process** – exposure, contrast, midtones, blacks, whites, print curve, temperature/tint, neutral picker (W), saturation.
 - **Colour balance lock** (⇧⌘L) – keeps one frame's measured balance and levels and applies them to the selected frames, for a consistent roll. Changing film type or base unlocks it.
@@ -19,6 +22,8 @@ A macOS film-negative scanning app (SwiftUI + Core Image, macOS 14+).
 
 | Key | |
 |---|---|
+| Space | Take a picture with the tethered camera |
+| L | Live view · P peaking · M magnifier · Esc back to the editor |
 | Tab / ⇧Tab, → / ← | Next / previous scan |
 | A | Auto crop and straighten (all selected frames) |
 | C | Crop tool · R reset crop |
@@ -36,4 +41,10 @@ RAW files (CR3, NEF, ARW, DNG, RAF…) are decoded linear through `CIRAWFilter`.
 build/Negativ.app/Contents/MacOS/Negativ --render <file> <out-folder> [tiff] [--autocrop]   # headless export using the roll's settings
 build/Negativ.app/Contents/MacOS/Negativ --detect <files…>   # detected frame rect and tilt per file
 build/Negativ.app/Contents/MacOS/Negativ --split <files…>    # every frame found per file
+build/Negativ.app/Contents/MacOS/Negativ --sheet <file> <out-folder>   # split a sheet and export each frame
+build/Negativ.app/Contents/MacOS/Negativ --overlay <out-folder> <files…>   # auto crop drawn on each scan (as a roll: two passes)
+build/Negativ.app/Contents/MacOS/Negativ --levels <files…>   # levels and density percentiles of the auto-cropped frame
+build/Negativ.app/Contents/MacOS/Negativ --capture <out-folder> [count]   # take pictures with a tethered Sony camera
+build/Negativ.app/Contents/MacOS/Negativ --liveview <out-folder> [frames] [ratio]   # live view frame rate (ratio 59/117 magnifies); saves the last frame
+NEG_DEBUG=1 …   # detector details (perforation fit, frame offset, gap score)
 ```

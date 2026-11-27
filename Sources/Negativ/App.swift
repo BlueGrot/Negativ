@@ -13,10 +13,62 @@ struct NegativApp: App {
         //   Negativ --split <files…>    every frame found per file
         let a = CommandLine.arguments
         func fmt(_ r: NormRect) -> String { String(format: "%.4f %.4f %.4f %.4f", r.x, r.y, r.w, r.h) }
+        //   Negativ --capture <out-folder> [count]   take pictures with a tethered Sony camera
+        if let i = a.firstIndex(of: "--capture"), a.count > i + 1 {
+            let dest = URL(fileURLWithPath: a[i + 1])
+            let count = a.count > i + 2 ? Int(a[i + 2]) ?? 1 : 1
+            let tether = SonyTether()
+            Task {
+                let start = Date()
+                while !tether.isReady {
+                    if Date().timeIntervalSince(start) > 15 { print("no camera:", tether.status); exit(1) }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                print("camera:", tether.cameraName ?? "?")
+                for _ in 0..<count {
+                    let t = Date()
+                    do {
+                        for shot in try await tether.capture() {
+                            try shot.data.write(to: dest.appendingPathComponent(shot.name))
+                            print(shot.name, shot.data.count, String(format: "%.1f s", Date().timeIntervalSince(t)))
+                        }
+                    } catch { print("failed:", error.localizedDescription); exit(1) }
+                }
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
+        //   Negativ --liveview <out-folder> [frames] [ratio]   live view rate; saves the last frame
+        if let i = a.firstIndex(of: "--liveview"), a.count > i + 1 {
+            let dest = URL(fileURLWithPath: a[i + 1])
+            let count = a.count > i + 2 ? Int(a[i + 2]) ?? 30 : 30
+            let ratio = a.count > i + 3 ? Int(a[i + 3]) ?? 0 : 0
+            let tether = SonyTether()
+            Task {
+                let start = Date()
+                while !tether.isReady {
+                    if Date().timeIntervalSince(start) > 15 { print("no camera:", tether.status); exit(1) }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if ratio > 0 { await tether.setMagnifier(ratio, at: CGPoint(x: 0.5, y: 0.5)); try? await Task.sleep(nanoseconds: 500_000_000) }
+                var got = 0, last: Data?
+                let t = Date()
+                while got < count {
+                    if let j = try? await tether.liveViewJPEG() { got += 1; last = j }
+                    if Date().timeIntervalSince(t) > 20 { break }
+                }
+                let dt = Date().timeIntervalSince(t)
+                print(String(format: "%d frames in %.2f s = %.1f fps, %d bytes", got, dt, Double(got) / dt, last?.count ?? 0))
+                if let last { try? last.write(to: dest.appendingPathComponent("liveview-\(ratio).jpg")) }
+                if ratio > 0 { await tether.setMagnifier(0, at: CGPoint(x: 0.5, y: 0.5)) }
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
         if let i = a.firstIndex(of: "--detect") {
             for path in a[(i + 1)...] {
                 let url = URL(fileURLWithPath: path)
-                let d = Pipeline.loadPreview(url, settings: EditSettings(), maxDim: 1200).flatMap(FrameDetector.detect)
+                let d = Pipeline.loadPreview(url, settings: EditSettings(), maxDim: 1200).flatMap { FrameDetector.detect($0) }
                 print(url.lastPathComponent, d.map { fmt($0.rect) + String(format: " tilt %+.2f", $0.tilt) } ?? "none")
             }
             exit(0)
@@ -29,12 +81,104 @@ struct NegativApp: App {
             }
             exit(0)
         }
+        //   Negativ --sheet <file> <out-folder>   find every frame on a sheet and export each
+        if let i = a.firstIndex(of: "--sheet"), a.count > i + 2 {
+            let input = URL(fileURLWithPath: a[i + 1])
+            let opts = ExportOptions(format: .jpeg, longEdge: 1200, dest: URL(fileURLWithPath: a[i + 2]))
+            let base = RollStore(folder: input.deletingLastPathComponent()).settings(for: FrameRef(url: input))
+            let frames = Pipeline.decodePreview(input).map { FrameDetector.detectSheet(source: $0, settings: base) } ?? []
+            print(input.lastPathComponent, frames.count, "frames")
+            for (n, f) in frames.enumerated() {
+                var s = base
+                s.straighten = f.straighten
+                s.crop = f.crop
+                print(String(format: "  %2d  straighten %+.2f  crop %@", n + 1, f.straighten, fmt(f.crop)))
+                _ = try? Exporter.export(input, name: "\(input.deletingPathExtension().lastPathComponent)-\(n + 1)", settings: s, options: opts)
+            }
+            exit(0)
+        }
+        //   Negativ --levels <files…>   levels and density percentiles of the auto-cropped frame
+        if let i = a.firstIndex(of: "--levels") {
+            for path in a[(i + 1)...] {
+                let url = URL(fileURLWithPath: path)
+                guard let src = Pipeline.decodePreview(url, maxDim: 1200, colourNegative: true) else { continue }
+                var s = EditSettings()
+                if let r = AutoCrop.run(source: src, settings: s) { s.straighten = r.straighten; s.crop = r.crop }
+                let lin = Pipeline.renderLinear(Pipeline.applyGeometry(src, s))
+                let lv = Processor.analyze(lin, settings: s)
+                var dens: [[Float]] = [[], [], []]
+                let c = s.crop.inset(by: 0.03)
+                for y in stride(from: Int(c.y * Double(lin.height)), to: Int((c.y + c.h) * Double(lin.height)), by: 2) {
+                    for x in stride(from: Int(c.x * Double(lin.width)), to: Int((c.x + c.w) * Double(lin.width)), by: 2) {
+                        let k = (y * lin.width + x) * 4
+                        for ch in 0..<3 { dens[ch].append(-log10f(max(lin.pixels[k + ch], 1e-5))) }
+                    }
+                }
+                func pct(_ v: [Float], _ q: Double) -> Float { let s = v.sorted(); return s[min(s.count - 1, Int(Double(s.count) * q))] }
+                print(url.lastPathComponent, String(format: "lo %.3f %.3f %.3f  hi %.3f %.3f %.3f  span %.3f %.3f %.3f",
+                                                    lv.lo.x, lv.lo.y, lv.lo.z, lv.hi.x, lv.hi.y, lv.hi.z,
+                                                    lv.hi.x - lv.lo.x, lv.hi.y - lv.lo.y, lv.hi.z - lv.lo.z))
+                for q in [0.002, 0.05, 0.25, 0.5, 0.75, 0.95, 0.998] {
+                    print(String(format: "   p%5.1f  %.3f %.3f %.3f", q * 100, pct(dens[0], q), pct(dens[1], q), pct(dens[2], q)))
+                }
+            }
+            exit(0)
+        }
+        //   Negativ --overlay <out-folder> <files…>   auto crop drawn on the straightened scan
+        //   (two passes as in the app: frames off the roll's perforation offset are placed again)
+        if let i = a.firstIndex(of: "--overlay"), a.count > i + 2 {
+            let dest = URL(fileURLWithPath: a[i + 1])
+            let urls = a[(i + 2)...].map { URL(fileURLWithPath: $0) }
+            let rollSettings = urls.map { RollStore(folder: $0.deletingLastPathComponent()).settings(for: FrameRef(url: $0)) }
+            let sources = zip(urls, rollSettings).map { Pipeline.decodePreview($0, maxDim: 1200, colourNegative: $1.mode == .colorNegative) }
+            var results = zip(urls, sources).map { _, src in src.flatMap { AutoCrop.run(source: $0, settings: EditSettings()) } }
+            if let offset = AutoCrop.rollOffset(results.compactMap { $0 }) {
+                print(String(format: "roll: frames start %.2f pitch past a hole", offset))
+                for k in results.indices {
+                    guard let r = results[k], AutoCrop.disagrees(r, with: offset), let src = sources[k] else { continue }
+                    print("  placed again:", urls[k].lastPathComponent, String(format: "(was %.2f)", r.offset ?? -1))
+                    results[k] = AutoCrop.run(source: src, settings: EditSettings(), offset: offset)
+                }
+            }
+            for (k, url) in urls.enumerated() {
+                guard let src = sources[k] else { continue }
+                var s = EditSettings()
+                let r = results[k]
+                if let r { s.straighten = r.straighten }
+                let lin = Pipeline.renderLinear(Pipeline.applyGeometry(src, s))
+                var px = [UInt8](repeating: 255, count: lin.width * lin.height * 4)
+                for j in 0..<(lin.width * lin.height) {
+                    for c in 0..<3 { px[j * 4 + c] = UInt8(min(1, Processor.srgbEncode(lin.pixels[j * 4 + c])) * 255) }
+                }
+                if let c = r?.crop {
+                    let x0 = Int(c.x * Double(lin.width)), x1 = Int((c.x + c.w) * Double(lin.width)) - 1
+                    let y0 = Int(c.y * Double(lin.height)), y1 = Int((c.y + c.h) * Double(lin.height)) - 1
+                    func dot(_ x: Int, _ y: Int) {
+                        guard x >= 0, y >= 0, x < lin.width, y < lin.height else { return }
+                        let k = (y * lin.width + x) * 4
+                        px[k] = 0; px[k + 1] = 255; px[k + 2] = 0
+                    }
+                    for t in 0..<3 {
+                        for x in x0...max(x0, x1) { dot(x, y0 + t); dot(x, y1 - t) }
+                        for y in y0...max(y0, y1) { dot(x0 + t, y); dot(x1 - t, y) }
+                    }
+                }
+                print(url.lastPathComponent, r.map { String(format: "straighten %+.2f crop %@", $0.straighten, fmt($0.crop)) } ?? "none")
+                if let cg = Processor.makeCGImage8(px, w: lin.width, h: lin.height),
+                   let d = CGImageDestinationCreateWithURL(dest.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".jpg") as CFURL,
+                                                           "public.jpeg" as CFString, 1, nil) {
+                    CGImageDestinationAddImage(d, cg, nil)
+                    CGImageDestinationFinalize(d)
+                }
+            }
+            exit(0)
+        }
         if let i = a.firstIndex(of: "--render"), a.count > i + 2 {
             let input = URL(fileURLWithPath: a[i + 1])
             let format: ExportOptions.Format = a.contains("tiff") ? .tiff16 : .jpeg
             let opts = ExportOptions(format: format, dest: URL(fileURLWithPath: a[i + 2]))
             var settings = RollStore(folder: input.deletingLastPathComponent()).settings(for: FrameRef(url: input))
-            if a.contains("--autocrop"), let src = Pipeline.decodePreview(input, maxDim: 1200),
+            if a.contains("--autocrop"), let src = Pipeline.decodePreview(input, maxDim: 1200, colourNegative: settings.mode == .colorNegative),
                let r = AutoCrop.run(source: src, settings: settings) {
                 settings.straighten = r.straighten
                 settings.crop = r.crop
@@ -54,6 +198,7 @@ struct NegativApp: App {
             ContentView()
                 .environmentObject(app)
                 .environmentObject(app.editor)
+                .environmentObject(app.tether)
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 1060, minHeight: 680)
         }
@@ -83,6 +228,9 @@ struct NegativCommands: Commands {
                 .keyboardShortcut("i", modifiers: [.command, .shift])
             Button("Open…") { app.openFiles() }
                 .keyboardShortcut("o")
+            Divider()
+            Button("Take Picture with Camera  (Space)") { app.captureFromCamera() }
+            Toggle("Auto Crop New Pictures", isOn: $app.autoCropCaptures)
             Divider()
             Button("Choose Library Folder…") { app.chooseLibraryRoot() }
             Divider()

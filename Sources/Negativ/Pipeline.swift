@@ -44,7 +44,7 @@ enum Pipeline {
         "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2",
         "pef", "srw", "3fr", "iiq", "erf", "kdc", "mos", "mrw", "x3f", "rwl", "fff",
     ]
-    static let imageExtensions: Set<String> = ["jpg", "jpeg", "tif", "tiff", "png", "heic", "heif"]
+    static let imageExtensions: Set<String> = ["jpg", "jpeg", "tif", "tiff", "png", "heic", "heif", "webp"]
 
     static func isRaw(_ url: URL) -> Bool { rawExtensions.contains(url.pathExtension.lowercased()) }
     static func isSupported(_ url: URL) -> Bool {
@@ -52,10 +52,23 @@ enum Pipeline {
         return rawExtensions.contains(e) || imageExtensions.contains(e)
     }
 
+    /// Raw white balance for colour negatives: warm enough to neutralise the orange mask
+    /// before the camera's colour matrix. Under the camera's own balance the mask leaves very
+    /// little blue, and the matrix (which takes some red and green out of blue) drives what there
+    /// is below zero: the densest blue in the picture is lost and inverts to a strong blue cast.
+    /// (B&W negatives and slides keep the camera's balance: B&W has no mask, and a slide's colour
+    /// is the light's.)
+    static let negativeTemperature: Float = 2000
+
     /// Decoded, scene-linear source image with camera orientation applied.
-    static func sourceImage(_ url: URL, maxDim: CGFloat?) -> CIImage? {
+    /// `colourNegative`: decode for a colour negative (see `negativeTemperature`).
+    static func sourceImage(_ url: URL, maxDim: CGFloat?, colourNegative: Bool = false) -> CIImage? {
         if isRaw(url), let raw = CIRAWFilter(imageURL: url) {
             raw.boostAmount = 0 // linear response, no camera tone curve
+            if colourNegative {
+                raw.neutralTemperature = negativeTemperature
+                raw.neutralTint = 0
+            }
             if raw.isLuminanceNoiseReductionSupported { raw.luminanceNoiseReductionAmount = 0 } // keep the grain
             if let maxDim {
                 let m = max(raw.nativeSize.width, raw.nativeSize.height)
@@ -144,8 +157,8 @@ enum Pipeline {
 
     /// Decodes a frame once to an in-memory linear image (no geometry), so rotating and
     /// straightening can re-render from memory instead of decoding the RAW again.
-    static func decodePreview(_ url: URL, maxDim: CGFloat = previewMaxDim) -> CIImage? {
-        guard let src = sourceImage(url, maxDim: maxDim) else { return nil }
+    static func decodePreview(_ url: URL, maxDim: CGFloat = previewMaxDim, colourNegative: Bool = false) -> CIImage? {
+        guard let src = sourceImage(url, maxDim: maxDim, colourNegative: colourNegative) else { return nil }
         let lin = renderLinear(toOrigin(src))
         let data = lin.pixels.withUnsafeBytes { Data($0) }
         return CIImage(bitmapData: data, bytesPerRow: lin.width * 16,
@@ -154,12 +167,12 @@ enum Pipeline {
 
     /// Full oriented frame (uncropped) at preview resolution.
     static func loadPreview(_ url: URL, settings: EditSettings, maxDim: CGFloat = previewMaxDim) -> LinearImage? {
-        guard let src = sourceImage(url, maxDim: maxDim) else { return nil }
+        guard let src = sourceImage(url, maxDim: maxDim, colourNegative: settings.mode == .colorNegative) else { return nil }
         return renderLinear(applyGeometry(src, settings))
     }
 
     static func loadThumbnail(_ url: URL, settings: EditSettings, maxDim: Int) -> LinearImage? {
-        guard let src = thumbnailSource(url, maxDim: maxDim) ?? sourceImage(url, maxDim: CGFloat(maxDim)) else { return nil }
+        guard let src = thumbnailSource(url, maxDim: maxDim) ?? sourceImage(url, maxDim: CGFloat(maxDim), colourNegative: settings.mode == .colorNegative) else { return nil }
         return renderLinear(applyGeometry(src, settings))
     }
 }

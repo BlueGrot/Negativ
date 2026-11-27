@@ -45,7 +45,7 @@ final class EditorModel: ObservableObject {
     private var linear: LinearImage?
     private var linearGeometry = EditSettings()
     /// The current frame decoded once, before geometry; rotating re-renders from this.
-    private var source: (url: URL, image: CIImage)?
+    private var source: (url: URL, negative: Bool, image: CIImage)?
     private var geometryInFlight: Int?
     private var geometryDirty = false
     private var levels: (key: String, value: Levels)?
@@ -142,7 +142,8 @@ final class EditorModel: ObservableObject {
     }
 
     private func applyChange(from old: EditSettings) {
-        if old.geometryKey != settings.geometryKey {
+        // Colour negatives are decoded with a raw white balance of their own.
+        if old.geometryKey != settings.geometryKey || (old.mode == .colorNegative) != (settings.mode == .colorNegative) {
             reload()
             return
         }
@@ -165,16 +166,17 @@ final class EditorModel: ObservableObject {
         geometryInFlight = gen
         geometryDirty = false
         let s = settings
-        let cached = source?.url == url ? source?.image : nil
+        let negative = s.mode == .colorNegative
+        let cached = source?.url == url && source?.negative == negative ? source?.image : nil
         if cached == nil { loading = true }
         DispatchQueue.global(qos: .userInitiated).async {
-            let src = cached ?? Pipeline.decodePreview(url)
+            let src = cached ?? Pipeline.decodePreview(url, colourNegative: negative)
             let lin = src.map { Pipeline.renderLinear(Pipeline.applyGeometry($0, s)) }
             DispatchQueue.main.async {
                 if self.geometryInFlight == gen { self.geometryInFlight = nil }
                 guard gen == self.loadGeneration, url == self.url else { return }
                 self.loading = false
-                if let src { self.source = (url, src) }
+                if let src { self.source = (url, negative, src) }
                 self.linear = lin
                 self.linearGeometry = s
                 self.failed = lin == nil
@@ -264,7 +266,7 @@ final class EditorModel: ObservableObject {
 
     private let detailQueue = DispatchQueue(label: "negativ.detail", qos: .userInitiated)
     /// The full-resolution scan, decoded lazily; only touched on `detailQueue`.
-    private var fullSource: (url: URL, image: CIImage)?
+    private var fullSource: (url: URL, negative: Bool, image: CIImage)?
 
     /// Renders the visible area from the full-resolution scan with the current settings and
     /// levels, so zooming in shows real detail rather than an enlarged preview.
@@ -274,8 +276,9 @@ final class EditorModel: ObservableObject {
         let negative = showNegative || tool == .pickBase
         return await withCheckedContinuation { cont in
             detailQueue.async {
-                if self.fullSource?.url != url {
-                    self.fullSource = Pipeline.sourceImage(url, maxDim: nil).map { (url, $0.insertingIntermediate(cache: true)) }
+                let neg = s.mode == .colorNegative
+                if self.fullSource?.url != url || self.fullSource?.negative != neg {
+                    self.fullSource = Pipeline.sourceImage(url, maxDim: nil, colourNegative: neg).map { (url, neg, $0.insertingIntermediate(cache: true)) }
                 }
                 guard let src = self.fullSource?.image,
                       let lin = Pipeline.renderDetail(src, settings: s, rect: req.rect, maxPixels: req.pixels) else {
@@ -350,40 +353,30 @@ final class EditorModel: ObservableObject {
     }
 
     /// Straightens and crops to the film frame found in the scan (respecting a chosen aspect).
-    func autoCrop() {
-        guard let frame, let src = source?.image, source?.url == frame.url else { return }
+    /// Starts auto crop on the frame being edited, from its decoded preview; nil when that isn't
+    /// loaded yet. The returned function takes the completion (called on the main queue).
+    func autoCropResult(offset: Double?) -> ((@escaping (AutoCrop.Result?) -> Void) -> Void)? {
+        guard let frame, let src = source?.image, source?.url == frame.url else { return nil }
         let s0 = settings
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = AutoCrop.run(source: src, settings: s0)
-            DispatchQueue.main.async {
-                // Drop the result if the user moved on or changed things meanwhile.
-                guard frame == self.frame, self.settings == s0 else { return }
-                guard let result else {
-                    self.flash("No frame edge found")
-                    return
-                }
-                var s = s0
-                s.straighten = result.straighten
-                s.crop = result.crop
-                self.settings = s
-                if self.aspect != .free { self.applyAspect() }
-                if abs(result.straighten - s0.straighten) > 0.05 {
-                    self.flash(String(format: "Straightened by %+.1f°", result.straighten - s0.straighten))
-                }
+        return { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = AutoCrop.run(source: src, settings: s0, offset: offset)
+                DispatchQueue.main.async { done(result) }
             }
         }
     }
 
-    /// All frames in the current scan (for strips with several frames per shot).
-    func detectAllFrames(_ completion: @escaping ([NormRect]) -> Void) {
-        guard let linear, let frame else { return }
-        flash("Looking for frames…")
-        DispatchQueue.global(qos: .userInitiated).async {
-            let rects = FrameDetector.detectAll(linear)
-            DispatchQueue.main.async {
-                guard frame == self.frame else { return }
-                completion(rects)
-            }
+    /// Applies an auto crop result to the frame being edited.
+    func applyAutoCrop(_ result: AutoCrop.Result) {
+        let s0 = settings
+        var s = s0
+        s.straighten = result.straighten
+        s.crop = result.crop
+        guard s != s0 else { return }
+        settings = s
+        if aspect != .free { applyAspect() }
+        if abs(result.straighten - s0.straighten) > 0.05 {
+            flash(String(format: "Straightened by %+.1f°", result.straighten - s0.straighten))
         }
     }
 

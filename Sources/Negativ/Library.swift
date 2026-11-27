@@ -32,6 +32,10 @@ final class RollStore: ObservableObject {
     var onDefaultsDetected: ((FrameRef, EditSettings) -> Void)?
     private var saveWork: DispatchWorkItem?
     private var detecting = false
+    /// What auto crop found against the perforations, per frame (kept while the roll is open).
+    var perforationFindings: [String: AutoCrop.Result] = [:]
+    /// Where this roll's frames start against the perforations, once frames with clear gaps agree.
+    var perforationOffset: Double? { AutoCrop.rollOffset(Array(perforationFindings.values)) }
 
     var name: String { folder.lastPathComponent }
     private var sidecar: URL { folder.appendingPathComponent(".negativ.json") }
@@ -155,6 +159,15 @@ final class AppModel: ObservableObject {
     @Published var clipboard: EditSettings?
 
     @Published private(set) var autoCropping = 0
+    @Published private(set) var splitting = 0
+    @Published private(set) var capturing = false
+    /// Auto crop each picture taken from the camera as it arrives.
+    @Published var autoCropCaptures = UserDefaults.standard.object(forKey: "autoCropCaptures") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoCropCaptures, forKey: "autoCropCaptures") }
+    }
+
+    let tether = SonyTether()
+    private(set) lazy var live = LiveViewModel(tether: tether)
 
     let editor = EditorModel()
     private var observers: [Any] = []
@@ -355,56 +368,132 @@ final class AppModel: ObservableObject {
     }
 
     /// Auto-crops (and straightens) the current frame, and every other selected frame in the background.
+    /// On 35 mm film the camera's sprocket puts every frame of a roll at the same place against the
+    /// perforations: once frames with clear gaps between them agree on it, frames placed elsewhere
+    /// (thin or blank frames, whose gaps hardly show) are placed again there.
     func autoCropSelection() {
         guard let roll else { return }
-        if current != nil { editor.autoCrop() }
+        let frames = [current].compactMap { $0 } + selection.filter { $0 != current }.sorted { $0.key < $1.key }
+        guard !frames.isEmpty else { return }
+        let known = roll.perforationOffset
+        var pending = frames.count
         var misses = 0
-        for frame in selection where frame != current {
-            let s = roll.settings(for: frame)
+        var found: [FrameRef: AutoCrop.Result] = [:]
+
+        func apply(_ frame: FrameRef, _ r: AutoCrop.Result) {
+            if frame == current {
+                editor.applyAutoCrop(r)
+            } else {
+                applyToOther(frame, in: roll) { old in
+                    var ns = old
+                    ns.straighten = r.straighten
+                    ns.crop = r.crop
+                    return ns
+                }
+            }
+        }
+        func run(_ frame: FrameRef, offset: Double?, done: @escaping (AutoCrop.Result?) -> Void) {
             autoCropping += 1
+            if frame == current, let r = editor.autoCropResult(offset: offset) {
+                r { result in
+                    self.autoCropping -= 1
+                    done(result)
+                }
+                return
+            }
+            let s = roll.settings(for: frame)
             background.addOperation {
-                let result = Pipeline.decodePreview(frame.url, maxDim: 1200).flatMap { AutoCrop.run(source: $0, settings: s) }
+                let result = Pipeline.decodePreview(frame.url, maxDim: 1200, colourNegative: s.mode == .colorNegative)
+                    .flatMap { AutoCrop.run(source: $0, settings: s, offset: offset) }
                 DispatchQueue.main.async {
                     self.autoCropping -= 1
-                    guard self.roll === roll else { return }
-                    if let result {
-                        self.applyToOther(frame, in: roll) { old in
-                            var ns = old
-                            ns.straighten = result.straighten
-                            ns.crop = result.crop
-                            return ns
-                        }
-                    } else {
-                        misses += 1
-                    }
-                    if self.autoCropping == 0, misses > 0 {
-                        self.editor.flash("No frame edge found in \(misses) of the selected frames")
-                    }
+                    done(result)
                 }
+            }
+        }
+        func finished() {
+            if misses > 0 {
+                editor.flash(frames.count == 1 ? "No frame edge found" : "No frame edge found in \(misses) of the selected frames")
+            }
+            // Learned from this batch: place the frames that are off the roll's offset again.
+            guard known == nil, let offset = roll.perforationOffset else { return }
+            for (frame, r) in found where AutoCrop.disagrees(r, with: offset) {
+                run(frame, offset: offset) { result in
+                    guard self.roll === roll, let result else { return }
+                    roll.perforationFindings[frame.key] = result
+                    apply(frame, result)
+                }
+            }
+        }
+        for frame in frames {
+            run(frame, offset: known) { result in
+                pending -= 1
+                guard self.roll === roll else { return }
+                if let result {
+                    found[frame] = result
+                    if result.offset != nil { roll.perforationFindings[frame.key] = result }
+                    apply(frame, result)
+                } else {
+                    misses += 1
+                }
+                if pending == 0 { finished() }
             }
         }
     }
 
-    /// Finds every frame in the current scan; the first keeps this frame, the rest become virtual copies.
+    /// Finds every frame on the selected scans (a sheet of strips from a flatbed, a strip on a
+    /// light table). Each frame becomes its own entry in the roll, straightened and cropped:
+    /// the first keeps the scan's entry, the rest are virtual copies of it. Splitting a scan
+    /// again replaces its earlier copies.
     func splitCurrentIntoFrames() {
         guard let roll, let cur = current else { return }
-        editor.detectAllFrames { rects in
-            guard self.roll === roll, self.current == cur else { return }
-            guard let first = rects.first else {
-                self.editor.flash("No frames found")
-                return
+        var scans: [FrameRef] = []
+        for f in [cur] + roll.frames.filter({ selection.contains($0) }) {
+            let scan = FrameRef(url: f.url)
+            if !scans.contains(scan) { scans.append(scan) }
+        }
+        editor.flash(scans.count == 1 ? "Looking for frames…" : "Looking for frames in \(scans.count) scans…")
+        var pending = scans.count
+        var created: [FrameRef] = []
+        var total = 0
+        splitting += scans.count
+        for scan in scans {
+            let base = scan == current ? editor.settings : roll.settings(for: scan)
+            background.addOperation {
+                let frames = Pipeline.decodePreview(scan.url).map { FrameDetector.splitFrames(source: $0, settings: base) } ?? []
+                DispatchQueue.main.async {
+                    self.splitting -= 1
+                    pending -= 1
+                    defer {
+                        if pending == 0, self.roll === roll {
+                            if !created.isEmpty { self.selection = Set(created) }
+                            self.editor.flash(total == 0 ? "No frames found"
+                                : scans.count == 1 ? (total == 1 ? "Found one frame" : "Split into \(total) frames")
+                                : "Split \(scans.count) scans into \(total) frames")
+                        }
+                    }
+                    guard self.roll === roll, let first = frames.first else { return }
+                    // Earlier copies of this scan are replaced.
+                    for old in roll.frames where old.url == scan.url && old.copy > 0 {
+                        if self.current == old { self.current = scan }
+                        roll.removeCopy(old)
+                    }
+                    func settings(_ f: FrameDetector.SheetFrame) -> EditSettings {
+                        var s = base
+                        s.straighten = f.straighten
+                        s.crop = f.crop
+                        return s
+                    }
+                    if scan == self.current {
+                        self.editor.settings = settings(first)
+                    } else {
+                        self.applyToOther(scan, in: roll) { _ in settings(first) }
+                    }
+                    created.append(scan)
+                    for f in frames.dropFirst() { created.append(roll.addCopy(of: scan, settings: settings(f))) }
+                    total += frames.count
+                }
             }
-            var s = self.editor.settings
-            s.crop = first
-            self.editor.settings = s
-            var created: [FrameRef] = [cur]
-            for r in rects.dropFirst() {
-                var c = s
-                c.crop = r
-                created.append(roll.addCopy(of: cur, settings: c))
-            }
-            self.selection = Set(created)
-            self.editor.flash(rects.count == 1 ? "Found one frame" : "Split into \(rects.count) frames")
         }
     }
 
@@ -485,6 +574,90 @@ final class AppModel: ObservableObject {
         roll.set(new, for: frame)
     }
 
+    // MARK: Camera
+
+    /// Takes a picture with the tethered camera and adds it to the open roll (or a new roll for
+    /// today). The new frame starts from the settings of the frame on screen (same film), less its
+    /// crop and straightening, and is auto-cropped when that's on.
+    func captureFromCamera() {
+        guard tether.isReady, !capturing else {
+            NSLog("Negativ capture skipped: %@ capturing %d", String(describing: tether.status), capturing ? 1 : 0)
+            return
+        }
+        let folder: URL
+        if let roll {
+            folder = roll.folder
+        } else {
+            let f = DateFormatter()
+            f.dateFormat = "yyyy-MM-dd"
+            folder = libraryRoot.appendingPathComponent("\(f.string(from: Date())) Capture")
+        }
+        let base: EditSettings? = {
+            guard let roll, let ref = current ?? roll.frames.last, roll.hasSettings(ref) else { return nil }
+            var s = roll.settings(for: ref)
+            s.crop = .full
+            s.straighten = 0
+            return s
+        }()
+        capturing = true
+        Task {
+            do {
+                let shots = try await tether.capture()
+                // RAW+JPEG: the RAW is the scan; the JPEG would only be the same frame again.
+                let raws = shots.filter { Pipeline.isRaw(URL(fileURLWithPath: $0.name)) }
+                var saved: [URL] = []
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                for shot in raws.isEmpty ? shots : raws {
+                    let url = Self.freeName(shot.name, in: folder)
+                    try shot.data.write(to: url)
+                    saved.append(url)
+                }
+                let files = saved
+                await MainActor.run {
+                    self.live.didCapture()
+                    self.added(files, in: folder, settings: base)
+                }
+            } catch {
+                NSLog("Negativ capture failed: %@", error.localizedDescription)
+                await MainActor.run {
+                    self.capturing = false
+                    self.editor.flash(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func added(_ files: [URL], in folder: URL, settings base: EditSettings?) {
+        capturing = false
+        if roll?.folder.standardizedFileURL != folder.standardizedFileURL {
+            refreshRolls()
+            selectedRoll = folder.standardizedFileURL
+        }
+        guard let roll else { return }
+        roll.reload()
+        let frames = files.map { FrameRef(url: $0) }.filter { roll.frames.contains($0) }
+        guard let first = frames.first else { return }
+        for f in frames {
+            if let base { roll.set(base, for: f) }
+        }
+        if base == nil { roll.detectDefaults(queue: background) }
+        current = first
+        selection = [first]
+        if autoCropCaptures { autoCropSelection() }
+    }
+
+    /// `name` in `folder`, numbered if a file of that name is already there.
+    private static func freeName(_ name: String, in folder: URL) -> URL {
+        let url = folder.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: url.path) else { return url }
+        let stem = url.deletingPathExtension().lastPathComponent, ext = url.pathExtension
+        for n in 2... {
+            let u = folder.appendingPathComponent("\(stem)-\(n)").appendingPathExtension(ext)
+            if !FileManager.default.fileExists(atPath: u.path) { return u }
+        }
+        return url
+    }
+
     // MARK: Keyboard
 
     private func installKeyMonitor() {
@@ -505,10 +678,25 @@ final class AppModel: ObservableObject {
             case 48:                                     // tab / shift-tab
                 self.step(mods.contains(.shift) ? -1 : 1)
                 return nil
+            case 49:                                     // space: shoot
+                if self.tether.isReady { self.captureFromCamera(); return nil }
+                return e
             case 36, 76, 53:                             // return, enter, escape
                 if ed.tool != .none { ed.tool = .none; return nil }
+                if e.keyCode == 53, self.live.isOn { self.live.isOn = false; return nil }
                 return e
             default: break
+            }
+            if self.tether.cameraName != nil {
+                switch e.charactersIgnoringModifiers?.lowercased() {
+                case "l": self.live.isOn.toggle(); return nil
+                case "p" where self.live.isOn:
+                    let all = LiveViewModel.Peaking.allCases
+                    self.live.peaking = all[((all.firstIndex(of: self.live.peaking) ?? 0) + 1) % all.count]
+                    return nil
+                case "m" where self.live.isOn: self.live.stepRatio(); return nil
+                default: break
+                }
             }
             switch e.charactersIgnoringModifiers?.lowercased() {
             case "c": ed.tool = ed.tool == .crop ? .none : .crop

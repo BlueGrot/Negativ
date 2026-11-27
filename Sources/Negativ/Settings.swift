@@ -55,6 +55,10 @@ struct EditSettings: Codable, Hashable {
     /// Levels locked from a reference frame (lo RGB, hi RGB, floor), so a whole roll shares one
     /// colour balance. nil = measured per frame.
     var fixedLevels: [Float]? = nil
+    /// How the scan was decoded when the base and balance above were measured. 2: colour
+    /// negatives decoded with the orange mask neutralised in the raw white balance (see
+    /// `Pipeline.negativeTemperature`).
+    var decode = 2
 
     init() {}
 
@@ -134,6 +138,13 @@ struct EditSettings: Codable, Hashable {
         tint = v(.tint, d.tint)
         saturation = v(.saturation, d.saturation)
         fixedLevels = (try? c.decodeIfPresent([Float].self, forKey: .fixedLevels)) ?? nil
+        // A colour negative's film base and locked balance measured from the older decode
+        // (camera white balance) no longer match the scan as it's decoded now.
+        if v(.decode, 1) < 2, mode == .colorNegative {
+            filmBase = nil
+            fixedLevels = nil
+        }
+        decode = 2
     }
 }
 

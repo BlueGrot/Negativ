@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -85,7 +86,7 @@ enum Exporter {
         let name = url.lastPathComponent
         // Levels come from the same preview-sized analysis the editor uses, so the export matches the screen.
         guard let preview = Pipeline.loadPreview(url, settings: settings),
-              let src = Pipeline.sourceImage(url, maxDim: nil) else { throw ExportError.decode(name) }
+              let src = Pipeline.sourceImage(url, maxDim: nil, colourNegative: settings.mode == .colorNegative) else { throw ExportError.decode(name) }
         let levels = Processor.analyze(preview, settings: settings)
         let params = ToneParams(settings: settings, levels: levels)
 
@@ -197,6 +198,7 @@ final class ThumbCache {
 
     init() {
         linear.totalCostLimit = 300 << 20
+        sources.totalCostLimit = 300 << 20
         rendered.countLimit = 300
     }
 
@@ -232,8 +234,33 @@ final class ThumbCache {
         }
     }
 
+    /// Decoded scans for thumbnails of small crops, keyed by file and size.
+    private let sources = NSCache<NSString, CIImage>()
+
+    /// A frame that is a small part of its scan (one of many on a sheet): render just that part,
+    /// from a decode big enough for it, instead of cropping a thumbnail of the whole sheet.
+    private func buildCropped(_ url: URL, settings: EditSettings, maxDim: Int) -> CGImage? {
+        let c = settings.crop
+        let decodeDim = min(6000, Int((Double(maxDim) / max(c.w, c.h) / 1000).rounded(.up)) * 1000)
+        let key = "\(url.path)|\(decodeDim)|\(settings.mode == .colorNegative)" as NSString
+        let source: CIImage
+        if let s = sources.object(forKey: key) {
+            source = s
+        } else {
+            guard let s = Pipeline.decodePreview(url, maxDim: CGFloat(decodeDim), colourNegative: settings.mode == .colorNegative) else { return nil }
+            sources.setObject(s, forKey: key, cost: Int(s.extent.width * s.extent.height) * 16)
+            source = s
+        }
+        guard let lin = Pipeline.renderDetail(source, settings: settings, rect: c, maxPixels: CGSize(width: maxDim, height: maxDim)) else { return nil }
+        var whole = settings
+        whole.crop = .full
+        let levels = Processor.analyze(lin, settings: whole)
+        return Processor.render(lin, settings: whole, levels: levels, negative: false)?.0
+    }
+
     private func build(_ url: URL, settings: EditSettings, maxDim: Int, accurate: Bool) -> CGImage? {
-        let key = "\(url.path)|\(settings.geometryKey)|\(maxDim)|\(accurate)" as NSString
+        if accurate, max(settings.crop.w, settings.crop.h) < 0.6 { return buildCropped(url, settings: settings, maxDim: maxDim) }
+        let key = "\(url.path)|\(settings.geometryKey)|\(maxDim)|\(accurate)|\(settings.mode == .colorNegative)" as NSString
         let lin: LinearImage
         if let c = linear.object(forKey: key) {
             lin = c
