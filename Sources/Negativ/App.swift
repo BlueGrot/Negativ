@@ -65,6 +65,62 @@ struct NegativApp: App {
             }
             RunLoop.main.run()
         }
+        //   Negativ --dump <raw> <out-folder> <grid-width>
+        //   Lab: writes the frame's decode (with its roll settings' geometry, cropped) as raw float
+        //   RGB (<name>.f32 + .json).
+        if let i = a.firstIndex(of: "--dump"), a.count > i + 3 {
+            let url = URL(fileURLWithPath: a[i + 1]), out = URL(fileURLWithPath: a[i + 2])
+            let s = RollStore(folder: url.deletingLastPathComponent()).settings(for: FrameRef(url: url))
+            guard let img = Pipeline.loadPreview(url, settings: s, maxDim: CGFloat(Double(a[i + 3]) ?? 1200)) else { print("decode failed"); exit(1) }
+            let W = img.width, H = img.height
+            let x0 = max(0, Int(s.crop.x * Double(W))), x1 = min(W, Int((s.crop.x + s.crop.w) * Double(W)))
+            let y0 = max(0, Int(s.crop.y * Double(H))), y1 = min(H, Int((s.crop.y + s.crop.h) * Double(H)))
+            var rgb: [Float] = []
+            rgb.reserveCapacity((x1 - x0) * (y1 - y0) * 3)
+            for y in y0..<y1 { for x in x0..<x1 { for c in 0..<3 { rgb.append(img.pixels[(y * W + x) * 4 + c]) } } }
+            let name = url.deletingPathExtension().lastPathComponent
+            try? rgb.withUnsafeBytes { Data($0) }.write(to: out.appendingPathComponent(name + ".f32"))
+            try? "{\"w\": \(x1 - x0), \"h\": \(y1 - y0)}".write(to: out.appendingPathComponent(name + ".json"), atomically: true, encoding: .utf8)
+            print(name, x1 - x0, y1 - y0)
+            exit(0)
+        }
+        //   Negativ --pair <negative> <print> <out-folder> <grid-width>
+        //   Lab: writes the negative (colour-negative decode and camera decode), the print, and
+        //   Negativ's current inversion as raw float RGB (.f32, with a .json of its size).
+        if let i = a.firstIndex(of: "--pair"), a.count > i + 4 {
+            let neg = URL(fileURLWithPath: a[i + 1]), prt = URL(fileURLWithPath: a[i + 2])
+            let out = URL(fileURLWithPath: a[i + 3])
+            let grid = CGFloat(Double(a[i + 4]) ?? 1200)
+            func write(_ img: LinearImage, _ name: String) {
+                var rgb = [Float](repeating: 0, count: img.width * img.height * 3)
+                for p in 0..<(img.width * img.height) { for c in 0..<3 { rgb[p * 3 + c] = img.pixels[p * 4 + c] } }
+                try? rgb.withUnsafeBytes { Data($0) }.write(to: out.appendingPathComponent(name + ".f32"))
+                try? "{\"w\": \(img.width), \"h\": \(img.height)}".write(to: out.appendingPathComponent(name + ".json"), atomically: true, encoding: .utf8)
+                print(name, img.width, img.height)
+            }
+            let cn = EditSettings(mode: .colorNegative)
+            guard let negCN = Pipeline.loadPreview(neg, settings: cn, maxDim: grid),
+                  let negCam = Pipeline.loadPreview(neg, settings: EditSettings(mode: .positive), maxDim: grid),
+                  let print_ = Pipeline.loadPreview(prt, settings: EditSettings(mode: .positive), maxDim: 1600) else { print("decode failed"); exit(1) }
+            write(negCN, "neg2000K")
+            write(negCam, "negCamera")
+            write(print_, "print")
+            // Negativ as it is today (auto levels over the frame, default tone).
+            let levels = Processor.analyze(negCN, settings: cn)
+            let p = ToneParams(settings: cn, levels: levels)
+            var inv = negCN.pixels
+            negCN.pixels.withUnsafeBufferPointer { src in
+                for px in 0..<(negCN.width * negCN.height) {
+                    let v = Processor.pixel(src.baseAddress! + px * 4, p, negative: false)
+                    // back to linear for comparison
+                    func lin(_ x: Float) -> Float { x <= 0.04045 ? x / 12.92 : powf((x + 0.055) / 1.055, 2.4) }
+                    inv[px * 4] = lin(v.x); inv[px * 4 + 1] = lin(v.y); inv[px * 4 + 2] = lin(v.z)
+                }
+            }
+            write(LinearImage(width: negCN.width, height: negCN.height, pixels: inv), "negativ")
+            print("levels", levels.array)
+            exit(0)
+        }
         if let i = a.firstIndex(of: "--detect") {
             for path in a[(i + 1)...] {
                 let url = URL(fileURLWithPath: path)

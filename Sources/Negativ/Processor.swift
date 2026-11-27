@@ -63,6 +63,55 @@ struct ToneParams {
     }
 }
 
+/// Print paper response for colour negatives, learned from lab prints of Fuji NPH400 frames in the
+/// BlueNeg dataset (Copyrighted by Tien-Tsin Wong) and tested on frames and stocks it never saw.
+/// Input: auto-levelled negative density per channel (0 = thinnest, 1 = densest). Output: sRGB value.
+enum Paper {
+    /// Per print channel: weights of the negative's R, G, B and an offset, giving the exposure the
+    /// paper gets (in print density before the paper curve).
+    static let mix = (SIMD4<Float>(-2.12276, 0.00485, -0.00314, 1.90624),
+                      SIMD4<Float>(0.00011, -2.02885, -0.00919, 1.92361),
+                      SIMD4<Float>(0.01334, 0.00395, -1.80658, 1.89273))
+    /// Paper curve: density = white + (black - white) / (1 + exp(-(x - centre) / width)).
+    static let white: Float = 0.12347, black: Float = 2.57591, centre: Float = 1.37468, width: Float = 0.48853
+    /// Highlight shoulder width (density): the brightest channel eases into paper white, the same
+    /// shift for all three so the hue is kept.
+    static let shoulder: Float = 0.12
+    /// The Print curve slider's default, which adds nothing on top of the paper.
+    static let curveDefault: Float = 0.3
+
+    @inline(__always) static func print(_ n: SIMD3<Float>) -> SIMD3<Float> {
+        // The paper's own range (its dimmest white, its deepest black) is stretched so the levels'
+        // ends reach white and black: the shape is the paper's, the range is the screen's.
+        let l = (linear(n) - ends.lo) * ends.invSpan
+        return SIMD3(Processor.srgbEncode(min(l.x, 1)), Processor.srgbEncode(min(l.y, 1)), Processor.srgbEncode(min(l.z, 1)))
+    }
+
+    /// Linear light of the print.
+    @inline(__always) static func linear(_ n: SIMD3<Float>) -> SIMD3<Float> {
+        let x = SIMD4<Float>(n.x, n.y, n.z, 1)
+        let e = SIMD3<Float>((mix.0 * x).sum(), (mix.1 * x).sum(), (mix.2 * x).sum())
+        var d = SIMD3<Float>(curve(e.x), curve(e.y), curve(e.z))
+        let m = d.min()
+        if m < white + shoulder {
+            let soft = white + shoulder * expf(min(m - white - shoulder, 0) / shoulder)
+            d += SIMD3(repeating: soft - m)
+        }
+        return SIMD3<Float>(powf(10, -d.x), powf(10, -d.y), powf(10, -d.z))
+    }
+
+    /// Luminance of the print at the levels' ends (all channels 0, all channels 1).
+    static let ends: (lo: Float, invSpan: Float) = {
+        let lo = (linear(SIMD3(repeating: 0)) * Processor.luma).sum()
+        let hi = (linear(SIMD3(repeating: 1)) * Processor.luma).sum()
+        return (lo, 1 / max(hi - lo, 1e-3))
+    }()
+
+    @inline(__always) static func curve(_ x: Float) -> Float {
+        white + (black - white) / (1 + expf(-(x - centre) / width))
+    }
+}
+
 enum Processor {
     static let luma = SIMD3<Float>(0.2126, 0.7152, 0.0722)
     static let zero = SIMD3<Float>(repeating: 0)
@@ -101,6 +150,10 @@ enum Processor {
 
     @inline(__always) static func tone(_ r: SIMD3<Float>, _ p: ToneParams) -> SIMD3<Float> {
         var v = normalised(r, p) + p.offset
+        // Colour negatives are printed through the learned paper response; exposure and colour
+        // balance shift the negative along it, as in an enlarger.
+        let paper = p.mode == .colorNegative
+        if paper { v = Paper.print(v) }
         v = 0.5 + (v - 0.5) * p.contrast
         v = (v - p.black) * p.invWB
         // Highlights / shadows: reshape the ends of the range, reaching past white and black too,
@@ -117,9 +170,12 @@ enum Processor {
         }
         v = v.clamped(lowerBound: zero, upperBound: one)
         if p.invGamma != 1 { v = SIMD3(powf(v.x, p.invGamma), powf(v.y, p.invGamma), powf(v.z, p.invGamma)) }
-        if p.curve != 0 {
+        // The paper response already has the print's S shape: there the slider's default adds none,
+        // and it steepens or flattens from there.
+        let curve = paper ? p.curve - Paper.curveDefault : p.curve
+        if curve != 0 {
             let s = v * v * (3 - 2 * v)
-            v += (s - v) * p.curve
+            v += (s - v) * curve
         }
         if p.saturation != 1 {
             let l = (v * luma).sum()
@@ -221,7 +277,52 @@ enum Processor {
         let span = pointwiseMax(hi - lo, SIMD3(repeating: 0.05))
         lo -= span * 0.02
         hi = lo + span * 1.04
+        if settings.mode == .colorNegative {
+            // Balancing each channel on the frame's extremes leaves night and mixed-light frames
+            // green: the brightest spots are lamps. The eye adapts green light away but keeps
+            // warm and cool, so only the green-magenta axis is neutralised, on the mid-tones.
+            let sample = raws.indices.filter { keep[$0] }
+            let stride = max(1, sample.count / 20_000)
+            let pick = Swift.stride(from: 0, to: sample.count, by: stride).map { raws[sample[$0]] }
+            let s = neutralTint(pick, levels: Levels(lo: lo, hi: hi, floor: floor), settings: settings)
+            let d = SIMD3<Float>(-s / 2, s, -s / 2) * (hi - lo)
+            lo -= d
+            hi -= d
+        }
         return Levels(lo: lo, hi: hi, floor: floor)
+    }
+
+    /// Shift of green against red and blue (in levelled units) that brings the median green-magenta
+    /// tint (CIELAB a*) of the frame's mid-tones to zero, with default tone settings.
+    static func neutralTint(_ raws: [SIMD3<Float>], levels: Levels, settings: EditSettings) -> Float {
+        guard raws.count > 500 else { return 0 }
+        var base = EditSettings(mode: settings.mode)
+        base.filmBase = settings.filmBase
+        let p = ToneParams(settings: base, levels: levels)
+        func lin(_ x: Float) -> Float { x <= 0.04045 ? x / 12.92 : powf((x + 0.055) / 1.055, 2.4) }
+        func f(_ t: Float) -> Float { t > 0.008856 ? cbrtf(t) : 7.787 * t + 16 / 116 }
+        var shift: Float = 0
+        for _ in 0..<12 {
+            var a: [Float] = []
+            a.reserveCapacity(raws.count)
+            let adj = SIMD3<Float>(-shift / 2, shift, -shift / 2)
+            for r in raws {
+                var q = p
+                q.offset = adj
+                let v = tone(r, q)
+                let c = SIMD3(lin(v.x), lin(v.y), lin(v.z))
+                let X = (0.4124 * c.x + 0.3576 * c.y + 0.1805 * c.z) / 0.95047
+                let Y = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+                let Z = (0.0193 * c.x + 0.1192 * c.y + 0.9505 * c.z) / 1.08883
+                let L = 116 * f(Y) - 16, A = 500 * (f(X) - f(Y)), B = 200 * (f(Y) - f(Z))
+                if L > 20, L < 85, (A * A + B * B).squareRoot() < 60 { a.append(A) }
+            }
+            guard a.count > 200 else { break }
+            a.sort()
+            shift += a[a.count / 2] * 0.004
+            shift = min(max(shift, -0.15), 0.15)
+        }
+        return shift
     }
 
     /// Binary erosion: a cell survives only if every cell within `r` (box) is set.
