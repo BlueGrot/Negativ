@@ -469,6 +469,21 @@ struct InspectorView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    if editor.settings.mode == .colorNegative {
+                        let film = FilmProfiles.profile(editor.settings.film)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Picker("Stock", selection: Binding(get: { film.id }, set: { app.setFilm($0) })) {
+                                ForEach(FilmProfiles.all) { p in
+                                    Text(p.alsoSoldAs.isEmpty ? p.name : "\(p.name) (\(p.alsoSoldAs))").tag(p.id)
+                                }
+                            }
+                            .help("Film stock, for the current and the selected frames: how the negative is printed")
+                            Text(film.isTrained ? "Trained on \(film.trainedOn ?? "")"
+                                                : "Not trained yet: printed like Generic")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     if editor.settings.mode != .positive {
                         HStack(spacing: 8) {
                             RoundedRectangle(cornerRadius: 3)

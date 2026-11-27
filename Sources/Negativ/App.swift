@@ -65,12 +65,14 @@ struct NegativApp: App {
             }
             RunLoop.main.run()
         }
-        //   Negativ --dump <raw> <out-folder> <grid-width>
+        //   Negativ --dump <raw> <out-folder> <grid-width> [--reference]
         //   Lab: writes the frame's decode (with its roll settings' geometry, cropped) as raw float
-        //   RGB (<name>.f32 + .json).
+        //   RGB (<name>.f32 + .json). With --reference: a reference picture (JPEG, HEIC, TIFF or a
+        //   camera raw as shot), whole and decoded as a positive.
         if let i = a.firstIndex(of: "--dump"), a.count > i + 3 {
             let url = URL(fileURLWithPath: a[i + 1]), out = URL(fileURLWithPath: a[i + 2])
-            let s = RollStore(folder: url.deletingLastPathComponent()).settings(for: FrameRef(url: url))
+            let s = a.contains("--reference") ? EditSettings(mode: .positive)
+                : RollStore(folder: url.deletingLastPathComponent()).settings(for: FrameRef(url: url))
             guard let img = Pipeline.loadPreview(url, settings: s, maxDim: CGFloat(Double(a[i + 3]) ?? 1200)) else { print("decode failed"); exit(1) }
             let W = img.width, H = img.height
             let x0 = max(0, Int(s.crop.x * Double(W))), x1 = min(W, Int((s.crop.x + s.crop.w) * Double(W)))
@@ -234,6 +236,7 @@ struct NegativApp: App {
             let format: ExportOptions.Format = a.contains("tiff") ? .tiff16 : .jpeg
             let opts = ExportOptions(format: format, dest: URL(fileURLWithPath: a[i + 2]))
             var settings = RollStore(folder: input.deletingLastPathComponent()).settings(for: FrameRef(url: input))
+            if let f = a.firstIndex(of: "--film"), a.count > f + 1 { settings.film = a[f + 1] }
             if a.contains("--autocrop"), let src = Pipeline.decodePreview(input, maxDim: 1200, colourNegative: settings.mode == .colorNegative),
                let r = AutoCrop.run(source: src, settings: settings) {
                 settings.straighten = r.straighten

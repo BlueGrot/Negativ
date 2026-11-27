@@ -544,14 +544,21 @@ final class AppModel: ObservableObject {
         apply(to: selection.union([current].compactMap { $0 })) { var s = $0; s.fixedLevels = a; return s }
     }
 
+    /// Sets the film stock for the current frame and the selection (a roll is usually one film).
+    func setFilm(_ id: String) {
+        apply(to: selection.union([current].compactMap { $0 })) { var s = $0; s.film = id; return s }
+    }
+
     func unlockBalance() {
         apply(to: selection.union([current].compactMap { $0 })) { var s = $0; s.fixedLevels = nil; return s }
     }
 
     func resetCurrent() {
         guard current != nil else { return }
-        // The film type is a fact about the film, not an edit.
-        editor.settings = EditSettings(mode: editor.settings.mode)
+        // The film type and stock are facts about the film, not edits.
+        var s = EditSettings(mode: editor.settings.mode)
+        s.film = editor.settings.film
+        editor.settings = s
     }
 
     private func apply(to frames: Set<FrameRef>, _ f: (EditSettings) -> EditSettings) {

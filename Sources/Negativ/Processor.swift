@@ -39,6 +39,8 @@ struct ToneParams {
     var invGamma: Float
     var curve: Float
     var saturation: Float
+    /// The film profile's paper response (colour negatives).
+    var paper: Paper
 
     static let wbScale: Float = 0.1
 
@@ -60,35 +62,56 @@ struct ToneParams {
         invGamma = 1 / powf(2, Float(s.midtones))
         curve = Float(s.curve)
         saturation = Float(s.saturation)
+        paper = FilmProfiles.paper(s.film)
     }
 }
 
-/// Print paper response for colour negatives, learned from lab prints of Fuji NPH400 frames in the
-/// BlueNeg dataset (Copyrighted by Tien-Tsin Wong) and tested on frames and stocks it never saw.
-/// Input: auto-levelled negative density per channel (0 = thinnest, 1 = densest). Output: sRGB value.
-enum Paper {
+/// Print paper response for one film profile. Input: auto-levelled negative density per channel
+/// (0 = thinnest, 1 = densest). Output: sRGB value.
+struct Paper {
     /// Per print channel: weights of the negative's R, G, B and an offset, giving the exposure the
     /// paper gets (in print density before the paper curve).
-    static let mix = (SIMD4<Float>(-2.12276, 0.00485, -0.00314, 1.90624),
-                      SIMD4<Float>(0.00011, -2.02885, -0.00919, 1.92361),
-                      SIMD4<Float>(0.01334, 0.00395, -1.80658, 1.89273))
+    let mix: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
     /// Paper curve: density = white + (black - white) / (1 + exp(-(x - centre) / width)).
-    static let white: Float = 0.12347, black: Float = 2.57591, centre: Float = 1.37468, width: Float = 0.48853
+    let white: Float, black: Float, centre: Float, width: Float
     /// Highlight shoulder width (density): the brightest channel eases into paper white, the same
     /// shift for all three so the hue is kept.
-    static let shoulder: Float = 0.12
+    let shoulder: Float
+    /// Power per channel on the levelled density before the paper (crossover).
+    let gamma: SIMD3<Float>
+    /// Luminance of the print at the levels' ends (all channels 0, all channels 1).
+    private(set) var lo: Float = 0
+    private(set) var invSpan: Float = 1
+
     /// The Print curve slider's default, which adds nothing on top of the paper.
     static let curveDefault: Float = 0.3
 
-    @inline(__always) static func print(_ n: SIMD3<Float>) -> SIMD3<Float> {
+    init(_ f: FilmProfile) {
+        let m = f.mix
+        mix = (SIMD4(m[0], m[1], m[2], m[3]), SIMD4(m[4], m[5], m[6], m[7]), SIMD4(m[8], m[9], m[10], m[11]))
+        white = f.curve[0]; black = f.curve[1]; centre = f.curve[2]; width = max(f.curve[3], 1e-3)
+        shoulder = max(f.shoulder, 1e-3)
+        gamma = SIMD3(f.gamma[0], f.gamma[1], f.gamma[2])
+        let a = (linear(SIMD3(repeating: 0)) * Processor.luma).sum()
+        let b = (linear(SIMD3(repeating: 1)) * Processor.luma).sum()
+        lo = a
+        invSpan = 1 / max(b - a, 1e-3)
+    }
+
+    @inline(__always) func print(_ n: SIMD3<Float>) -> SIMD3<Float> {
         // The paper's own range (its dimmest white, its deepest black) is stretched so the levels'
         // ends reach white and black: the shape is the paper's, the range is the screen's.
-        let l = (linear(n) - ends.lo) * ends.invSpan
+        let l = (linear(n) - lo) * invSpan
         return SIMD3(Processor.srgbEncode(min(l.x, 1)), Processor.srgbEncode(min(l.y, 1)), Processor.srgbEncode(min(l.z, 1)))
     }
 
     /// Linear light of the print.
-    @inline(__always) static func linear(_ n: SIMD3<Float>) -> SIMD3<Float> {
+    @inline(__always) func linear(_ n0: SIMD3<Float>) -> SIMD3<Float> {
+        var n = n0
+        if gamma != SIMD3(repeating: 1) {
+            let c = pointwiseMax(n, SIMD3(repeating: 0))
+            n = SIMD3(powf(c.x, gamma.x), powf(c.y, gamma.y), powf(c.z, gamma.z)) + (n - c)
+        }
         let x = SIMD4<Float>(n.x, n.y, n.z, 1)
         let e = SIMD3<Float>((mix.0 * x).sum(), (mix.1 * x).sum(), (mix.2 * x).sum())
         var d = SIMD3<Float>(curve(e.x), curve(e.y), curve(e.z))
@@ -100,14 +123,7 @@ enum Paper {
         return SIMD3<Float>(powf(10, -d.x), powf(10, -d.y), powf(10, -d.z))
     }
 
-    /// Luminance of the print at the levels' ends (all channels 0, all channels 1).
-    static let ends: (lo: Float, invSpan: Float) = {
-        let lo = (linear(SIMD3(repeating: 0)) * Processor.luma).sum()
-        let hi = (linear(SIMD3(repeating: 1)) * Processor.luma).sum()
-        return (lo, 1 / max(hi - lo, 1e-3))
-    }()
-
-    @inline(__always) static func curve(_ x: Float) -> Float {
+    @inline(__always) func curve(_ x: Float) -> Float {
         white + (black - white) / (1 + expf(-(x - centre) / width))
     }
 }
@@ -153,7 +169,7 @@ enum Processor {
         // Colour negatives are printed through the learned paper response; exposure and colour
         // balance shift the negative along it, as in an enlarger.
         let paper = p.mode == .colorNegative
-        if paper { v = Paper.print(v) }
+        if paper { v = p.paper.print(v) }
         v = 0.5 + (v - 0.5) * p.contrast
         v = (v - p.black) * p.invWB
         // Highlights / shadows: reshape the ends of the range, reaching past white and black too,
@@ -285,6 +301,7 @@ enum Processor {
             let stride = max(1, sample.count / 20_000)
             let pick = Swift.stride(from: 0, to: sample.count, by: stride).map { raws[sample[$0]] }
             let s = neutralTint(pick, levels: Levels(lo: lo, hi: hi, floor: floor), settings: settings)
+                * FilmProfiles.profile(settings.film).tintStrength
             let d = SIMD3<Float>(-s / 2, s, -s / 2) * (hi - lo)
             lo -= d
             hi -= d
@@ -298,6 +315,7 @@ enum Processor {
         guard raws.count > 500 else { return 0 }
         var base = EditSettings(mode: settings.mode)
         base.filmBase = settings.filmBase
+        base.film = settings.film
         let p = ToneParams(settings: base, levels: levels)
         func lin(_ x: Float) -> Float { x <= 0.04045 ? x / 12.92 : powf((x + 0.055) / 1.055, 2.4) }
         func f(_ t: Float) -> Float { t > 0.008856 ? cbrtf(t) : 7.787 * t + 16 / 116 }

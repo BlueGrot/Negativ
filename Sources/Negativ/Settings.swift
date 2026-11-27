@@ -38,6 +38,8 @@ struct EditSettings: Codable, Hashable {
     var crop = NormRect.full
     // Inversion
     var filmBase: [Float]? = nil  // linear RGB of the unexposed film rebate; nil = auto per frame
+    /// Film stock (a `FilmProfile` id): how colour negatives are printed.
+    var film = "generic"
     // Tone
     var exposure = 0.0
     var contrast = 1.0
@@ -73,6 +75,7 @@ struct EditSettings: Codable, Hashable {
         if straighten != o.straighten { f.insert("straighten") }
         if crop != o.crop { f.insert("crop") }
         if filmBase != o.filmBase { f.insert("filmBase") }
+        if film != o.film { f.insert("film") }
         if exposure != o.exposure { f.insert("exposure") }
         if contrast != o.contrast { f.insert("contrast") }
         if blacks != o.blacks { f.insert("blacks") }
@@ -89,7 +92,7 @@ struct EditSettings: Codable, Hashable {
     }
 
     var geometryKey: String { "\(quarterTurns)|\(flipH)|\(straighten)" }
-    var levelsKey: String { "\(geometryKey)|\(mode.rawValue)|\(filmBase ?? [])|\(fixedLevels ?? [])|\(crop.x),\(crop.y),\(crop.w),\(crop.h)" }
+    var levelsKey: String { "\(geometryKey)|\(mode.rawValue)|\(film)|\(filmBase ?? [])|\(fixedLevels ?? [])|\(crop.x),\(crop.y),\(crop.w),\(crop.h)" }
 
     /// Everything except geometry and crop, taken from `o`.
     func pastingAdjustments(from o: EditSettings) -> EditSettings {
@@ -126,6 +129,7 @@ struct EditSettings: Codable, Hashable {
         straighten = v(.straighten, d.straighten)
         crop = v(.crop, d.crop)
         filmBase = (try? c.decodeIfPresent([Float].self, forKey: .filmBase)) ?? nil
+        film = v(.film, d.film)
         exposure = v(.exposure, d.exposure)
         contrast = v(.contrast, d.contrast)
         blacks = v(.blacks, d.blacks)
