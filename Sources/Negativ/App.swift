@@ -156,6 +156,32 @@ struct NegativApp: App {
             exit(0)
         }
         //   Negativ --levels <files…>   levels and density percentiles of the auto-cropped frame
+        if let i = a.firstIndex(of: "--defaults"), i + 1 < a.count {
+            // Default settings a roll's never-edited scans get on opening (film edge, B&W detection)
+            let roll = RollStore(folder: URL(fileURLWithPath: a[i + 1]))
+            let q = OperationQueue(); q.maxConcurrentOperationCount = 4
+            roll.detectDefaults(queue: q)
+            while roll.isReadingEdges { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
+            roll.save()
+            for f in roll.frames {
+                let s = roll.settings(for: f), e = roll.edge(for: f)
+                print("\(f.displayName)\t\(s.mode.rawValue)\t\(s.mode == .colorNegative ? s.film : "-")\tflip \(s.flipH)\tframe \(e?.frameNumber ?? "-")\tedge \(e?.stock?.label ?? "-")")
+            }
+            exit(0)
+        }
+        if let i = a.firstIndex(of: "--edge") {
+            // What the film edge says: stock, frame number, whether the strip lies mirrored
+            for path in a[(i + 1)...] {
+                let url = URL(fileURLWithPath: path)
+                guard let r = EdgeReader.read(url) else { print("\(url.lastPathComponent): unreadable"); continue }
+                let stock = r.stock.map { "\($0.label) (\($0.mode.rawValue)\($0.film.map { ", " + $0 } ?? ""))" } ?? "-"
+                let mir = r.mirrored.map { $0 ? "mirrored" : "plain" } ?? "-"
+                let orange = EdgeReader.filmOrange(url).map { String(format: "%.2f", $0) } ?? "-"
+                print("\(url.lastPathComponent)\tstock: \(stock)\tframe: \(r.frameNumber ?? "-")\t\(mir)\torange \(orange)")
+                if ProcessInfo.processInfo.environment["EDGE_TEXT"] != nil { print("   ", r.text.joined(separator: " | ")) }
+            }
+            exit(0)
+        }
         if let i = a.firstIndex(of: "--levels") {
             for path in a[(i + 1)...] {
                 let url = URL(fileURLWithPath: path)

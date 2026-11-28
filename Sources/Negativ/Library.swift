@@ -28,23 +28,33 @@ final class RollStore: ObservableObject {
     @Published private(set) var files: [URL] = []
     @Published private(set) var frames: [FrameRef] = []
     @Published private(set) var settings: [String: EditSettings] = [:]
-    /// Called on the main queue when a frame's default settings were filled in by film-type detection.
-    var onDefaultsDetected: ((FrameRef, EditSettings) -> Void)?
+    /// Called on the main queue when a frame's default settings were filled in by film-type
+    /// detection; the second value is what detection had set before (nil: nothing).
+    var onDefaultsDetected: ((FrameRef, EditSettings, EditSettings?) -> Void)?
     private var saveWork: DispatchWorkItem?
-    private var detecting = false
+    private var detecting = false { didSet { isReadingEdges = detecting } }
+    @Published private(set) var isReadingEdges = false
     /// What auto crop found against the perforations, per frame (kept while the roll is open).
     var perforationFindings: [String: AutoCrop.Result] = [:]
     /// Where this roll's frames start against the perforations, once frames with clear gaps agree.
     var perforationOffset: Double? { AutoCrop.rollOffset(Array(perforationFindings.values)) }
 
+    /// What the film edge says, per scan file (name), once read. Kept in `.negativ-edge.json`.
+    @Published private(set) var edges: [String: EdgeReader.Reading] = [:]
+
     var name: String { folder.lastPathComponent }
     private var sidecar: URL { folder.appendingPathComponent(".negativ.json") }
+    private var edgeFile: URL { folder.appendingPathComponent(".negativ-edge.json") }
 
     init(folder: URL) {
         self.folder = folder
         if let data = try? Data(contentsOf: sidecar),
            let s = try? JSONDecoder().decode([String: EditSettings].self, from: data) {
             settings = s
+        }
+        if let data = try? Data(contentsOf: edgeFile),
+           let e = try? JSONDecoder().decode([String: EdgeReader.Reading].self, from: data) {
+            edges = e
         }
         reload()
     }
@@ -96,28 +106,95 @@ final class RollStore: ObservableObject {
         scheduleSave()
     }
 
-    /// Fills in B&W mode for scans that have never been edited and hold B&W film, in the
-    /// background, in roll order.
+    func edge(for f: FrameRef) -> EdgeReader.Reading? { edges[f.url.lastPathComponent] }
+
+    /// The stock the film edge names for this frame: its own edge, else the nearest scan in the
+    /// folder whose edge names one (scans of one strip lie next to each other, and a strip's
+    /// stock is printed only every few frames).
+    /// `colourNegative`: only stocks of that kind (when the scan's own film says which).
+    func edgeStock(near f: FrameRef, reach: Int = 6, colourNegative: Bool? = nil) -> EdgeReader.Stock? {
+        if let own = edges[f.url.lastPathComponent]?.stock { return own }
+        guard let i = files.firstIndex(of: f.url) else { return nil }
+        for d in 1...reach {
+            for j in [i - d, i + d] where files.indices.contains(j) {
+                if let st = edges[files[j].lastPathComponent]?.stock,
+                   colourNegative == nil || colourNegative == (st.mode == .colorNegative) { return st }
+            }
+        }
+        return nil
+    }
+
+    /// Whether the nearest scan whose edge text could be read reads mirrored (a strip lies the
+    /// same way up from frame to frame, though its text is printed only every few frames).
+    /// Only scans of the same stock count (`stock`: its label).
+    func edgeMirrored(near f: FrameRef, stock: String, reach: Int = 3) -> Bool? {
+        guard let i = files.firstIndex(of: f.url) else { return nil }
+        for d in 0...reach {
+            for j in d == 0 ? [i] : [i - d, i + d] where files.indices.contains(j) {
+                guard let e = edges[files[j].lastPathComponent], e.stock?.label == stock || (d == 0 && e.stock == nil)
+                else { continue }
+                if let m = e.mirrored { return m }
+            }
+        }
+        return nil
+    }
+
+    /// Default settings for a frame from its film edge: the stock's kind of film (and profile),
+    /// flipped when the strip reads mirrored. nil when no edge nearby says what the film is.
+    /// `colourNegative`: whether the scan's film has a colour negative's orange mask; a
+    /// neighbour's stock is only taken when it agrees (a folder may hold strips of different films).
+    func edgeDefaults(for f: FrameRef, colourNegative: Bool? = nil) -> EditSettings? {
+        guard let st = edgeStock(near: f, colourNegative: colourNegative) else { return nil }
+        var s = EditSettings(mode: st.mode)
+        if st.mode == .colorNegative, let film = st.film { s.film = film }
+        if edgeMirrored(near: f, stock: st.label) == true { s.flipH = true }
+        return s
+    }
+
+    /// Reads the film edge of every scan not read yet, and fills in default settings (kind of
+    /// film, stock, mirroring) for scans that have never been edited: from the edge where it says
+    /// what the film is, else B&W mode for scans that look monochrome. In the background, in roll order.
     func detectDefaults(queue: OperationQueue) {
         guard !detecting else { return }
         detecting = true
-        let todo = files.map { FrameRef(url: $0) }.filter { !hasSettings($0) }
+        let refs = files.map { FrameRef(url: $0) }
+        let fresh = Set(refs.filter { !hasSettings($0) })
+        var auto: [FrameRef: EditSettings] = [:]          // what detection set, to revise at the end
+        var looks: [FrameRef: Bool] = [:]                 // fresh scans: orange-masked film or not
         let group = DispatchGroup()
-        for f in todo {
+        for f in refs where edges[f.url.lastPathComponent] == nil || fresh.contains(f) {
             group.enter()
             queue.addOperation {
                 defer { group.leave() }
-                guard let lin = Pipeline.loadPreview(f.url, settings: EditSettings(), maxDim: 600),
-                      Processor.looksMonochrome(lin) else { return }
+                let known = DispatchQueue.main.sync { self.edges[f.url.lastPathComponent] }
+                let reading = known ?? EdgeReader.read(f.url)
+                let orange = fresh.contains(f) ? EdgeReader.filmOrange(f.url) : nil
+                let mono = fresh.contains(f)
+                    ? Pipeline.loadPreview(f.url, settings: EditSettings(), maxDim: 600).map(Processor.looksMonochrome) ?? false
+                    : false
                 DispatchQueue.main.async {
-                    guard !self.hasSettings(f) else { return }
-                    let s = EditSettings(mode: .bwNegative)
-                    self.set(s, for: f)
-                    self.onDefaultsDetected?(f, s)
+                    if let orange { looks[f] = orange >= 2 }
+                    if known == nil, let reading { self.edges[f.url.lastPathComponent] = reading; self.scheduleSave() }
+                    guard fresh.contains(f), !self.hasSettings(f) else { return }
+                    var s: EditSettings? = reading?.stock != nil ? self.edgeDefaults(for: f) : nil
+                    if s == nil, mono { s = EditSettings(mode: .bwNegative) }
+                    guard let s else { return }
+                    self.set(s, for: f); auto[f] = s
+                    self.onDefaultsDetected?(f, s, nil)
                 }
             }
         }
-        group.notify(queue: .main) { self.detecting = false }
+        group.notify(queue: .main) {
+            // Scans whose own edge said nothing take the stock of their neighbours on the strip
+            for f in fresh {
+                guard self.settings[f.key] == nil || self.settings[f.key] == auto[f],
+                      let s = self.edgeDefaults(for: f, colourNegative: looks[f]), s != self.settings(for: f) else { continue }
+                let before = auto[f]
+                self.set(s, for: f)
+                self.onDefaultsDetected?(f, s, before)
+            }
+            self.detecting = false
+        }
     }
 
     private func scheduleSave() {
@@ -131,6 +208,7 @@ final class RollStore: ObservableObject {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(settings) { try? data.write(to: sidecar, options: .atomic) }
+        if !edges.isEmpty, let data = try? enc.encode(edges) { try? data.write(to: edgeFile, options: .atomic) }
     }
 }
 
@@ -315,8 +393,9 @@ final class AppModel: ObservableObject {
         }
         let r = RollStore(folder: selectedRoll)
         // Film-type detection finishing for the open frame, before the user touched it.
-        r.onDefaultsDetected = { [weak self] frame, s in
-            guard let self, self.current == frame, self.editor.settings == EditSettings() else { return }
+        r.onDefaultsDetected = { [weak self] frame, s, before in
+            guard let self, self.current == frame,
+                  self.editor.settings == EditSettings() || self.editor.settings == before else { return }
             self.editor.replaceSettings(s, record: false)
         }
         roll = r
@@ -545,6 +624,28 @@ final class AppModel: ObservableObject {
     }
 
     /// Sets the film stock for the current frame and the selection (a roll is usually one film).
+    /// Frames whose film type or stock differs from what the film edge says.
+    var rollDisagreesWithEdge: Bool {
+        guard let roll else { return false }
+        return roll.frames.contains { f in
+            let s = f == current ? editor.settings : roll.settings(for: f)
+            guard let d = roll.edgeDefaults(for: f, colourNegative: s.mode == .colorNegative) else { return false }
+            return s.mode != d.mode || (d.mode == .colorNegative && s.film != d.film)
+        }
+    }
+
+    /// Gives every frame the stock its film edge names, or the nearest edge naming one of the
+    /// frame's kind (colour or not: a neighbour never switches that). Mirroring is left alone:
+    /// it would move crops already set.
+    func useEdgeStocks() {
+        guard let roll else { return }
+        for f in roll.frames {
+            let s = f == current ? editor.settings : roll.settings(for: f)
+            guard let d = roll.edgeDefaults(for: f, colourNegative: s.mode == .colorNegative) else { continue }
+            apply(to: [f]) { var s = $0; s.mode = d.mode; if d.mode == .colorNegative { s.film = d.film }; return s }
+        }
+    }
+
     func setFilm(_ id: String) {
         apply(to: selection.union([current].compactMap { $0 })) { var s = $0; s.film = id; return s }
     }

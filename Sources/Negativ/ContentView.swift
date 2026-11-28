@@ -183,7 +183,10 @@ struct RollView: View {
                 .frame(height: 128)
         }
         .navigationTitle(roll.name)
-        .navigationSubtitle(app.current.map { "\($0.displayName) · \(roll.frames.count) frames" } ?? "\(roll.frames.count) frames")
+        .navigationSubtitle(app.current.map { f in
+            let n = roll.edge(for: f)?.frameNumber.map { " · frame \($0)" } ?? ""
+            return "\(f.displayName)\(n) · \(roll.frames.count) frames"
+        } ?? "\(roll.frames.count) frames")
         .toolbar {
             ToolbarItemGroup {
                 Button { editor.rotate(clockwise: false) } label: { Label("Rotate Left", systemImage: "rotate.left") }
@@ -240,7 +243,8 @@ struct FilmstripView: View {
                     ForEach(Array(roll.frames.enumerated()), id: \.element) { i, frame in
                         let settings = roll.settings(for: frame)
                         let live = editor.thumbnail.flatMap { $0.key == frame.key && $0.settings == settings ? $0.image : nil }
-                        FrameCell(frame: frame, index: i + 1, settings: settings, live: live,
+                        FrameCell(frame: frame, index: i + 1, frameNumber: roll.edge(for: frame)?.frameNumber,
+                                  settings: settings, live: live,
                                   isCurrent: app.current == frame, isSelected: app.selection.contains(frame))
                             .id(frame)
                             .onTapGesture {
@@ -283,6 +287,8 @@ struct FilmstripView: View {
 struct FrameCell: View {
     let frame: FrameRef
     let index: Int
+    /// The number printed on the film edge beside this picture, when read.
+    var frameNumber: String? = nil
     let settings: EditSettings
     /// The editor's current rendering of this frame, when it's the one being edited.
     let live: CGImage?
@@ -316,7 +322,7 @@ struct FrameCell: View {
                 RoundedRectangle(cornerRadius: 3)
                     .stroke(isCurrent ? Color.accentColor : (isSelected ? Color.accentColor.opacity(0.5) : .clear), lineWidth: 2)
             )
-            Text("\(index)  \(frame.displayName)")
+            Text(frameNumber.map { "\(index)  \(frame.displayName)  #\($0)" } ?? "\(index)  \(frame.displayName)")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(isCurrent ? .primary : .secondary)
                 .lineLimit(1)

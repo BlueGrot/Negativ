@@ -469,6 +469,7 @@ struct InspectorView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    if let roll = app.roll, let frame = app.current { EdgeInfoView(roll: roll, frame: frame) }
                     if editor.settings.mode == .colorNegative {
                         let film = FilmProfiles.profile(editor.settings.film)
                         VStack(alignment: .leading, spacing: 3) {
@@ -687,5 +688,36 @@ struct HistogramView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+}
+
+
+/// What the film edge says about the current frame, and a way to give the roll what it says.
+struct EdgeInfoView: View {
+    @ObservedObject var roll: RollStore
+    let frame: FrameRef
+    @EnvironmentObject var app: AppModel
+    @EnvironmentObject var editor: EditorModel
+
+    var body: some View {
+        let own = roll.edge(for: frame)
+        if let stock = roll.edgeStock(near: frame, colourNegative: own?.stock != nil ? nil : editor.settings.mode == .colorNegative) {
+            let fromHere = own?.stock != nil
+            let matches = editor.settings.mode == stock.mode
+                && (stock.mode != .colorNegative || stock.film == nil || stock.film == editor.settings.film)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Film edge: \(stock.label)\(fromHere ? "" : " (next scans)")")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if !matches || app.rollDisagreesWithEdge {
+                    Button("Use for Roll") { app.useEdgeStocks() }
+                        .controlSize(.small)
+                        .help("Sets each frame's film type and stock to what its film edge (or the nearest edge read) says")
+                }
+            }
+        } else if own == nil, roll.isReadingEdges {
+            Text("Reading the film edge…").font(.caption).foregroundStyle(.secondary)
+        }
     }
 }
